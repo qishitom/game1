@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>方块对战 · 手机联机版</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='4' y='8' width='10' height='10' fill='%233b6fe0'/%3E%3Crect x='18' y='8' width='10' height='10' fill='%23e03b3b'/%3E%3C/svg%3E">
+<script src="https://fastly.jsdelivr.net/npm/peerjs@1.5.2/dist/peerjs.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  html, body { height: 100%; overflow: hidden; background: #1a1d24; color: #e6e8ec; touch-action: none; }
+
+  /* ===== 房间界面 ===== */
+  #roomUI {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px; padding: 24px; z-index: 20;
+  }
+  #roomUI h1 { font-size: 22px; font-weight: 700; }
+  #roomUI p { color: #9aa1ad; font-size: 14px; text-align: center; line-height: 1.6; }
+  #roomInput {
+    width: 220px; padding: 10px 12px; font-size: 16px; border-radius: 8px;
+    border: 1px solid #4a5160; background: #2b303b; color: #fff; text-align: center;
+  }
+  .row { display: flex; gap: 10px; }
+  .btn {
+    padding: 10px 18px; font-size: 16px; border: none; border-radius: 8px;
+    background: #3b6fe0; color: #fff; cursor: pointer;
+  }
+  .btn.secondary { background: #4a5160; }
+  #status { font-size: 14px; color: #8cb4ff; min-height: 20px; text-align: center; }
+
+  /* ===== 游戏界面 ===== */
+  #gameUI { position: fixed; inset: 0; display: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #roleLabel {
+    position: fixed; top: 12px; left: 0; right: 0; text-align: center;
+    font-size: 15px; color: #fff; z-index: 5; pointer-events: none;
+  }
+
+  /* 左下角：左右摇杆 */
+  #joy {
+    position: fixed; left: 24px; bottom: 28px; width: 132px; height: 132px;
+    border-radius: 50%; background: rgba(255,255,255,0.12);
+    border: 1px solid rgba(255,255,255,0.25); z-index: 10;
+  }
+  #joyKnob {
+    position: absolute; left: 50%; top: 50%; width: 58px; height: 58px;
+    border-radius: 50%; background: #3b6fe0; transform: translate(-50%, -50%);
+  }
+  #joyHint { position: fixed; left: 24px; bottom: 168px; font-size: 12px; color: #9aa1ad; z-index: 10; }
+
+  /* 右下角：跳跃大键 */
+  #jumpBtn {
+    position: fixed; right: 24px; bottom: 28px; width: 112px; height: 112px;
+    border-radius: 18px; border: 1px solid rgba(255,255,255,0.25);
+    background: rgba(255,255,255,0.12); color: #fff; font-size: 20px; font-weight: 700;
+    z-index: 10; touch-action: none;
+  }
+  #jumpBtn.active { background: #3b6fe0; }
+
+  #restartBtn {
+    position: fixed; left: 50%; bottom: 170px; transform: translateX(-50%);
+    padding: 10px 22px; font-size: 16px; border: none; border-radius: 10px;
+    background: #e03b3b; color: #fff; z-index: 11; display: none;
+  }
+</style>
+</head>
+<body>
+
+<!-- 房间界面 -->
+<div id="roomUI">
+  <h1>方块对战 · 联机</h1>
+  <p>一台手机创建房间，把房间号发给好友；<br>好友输入同一房间号加入即可对战。</p>
+  <input id="roomInput" placeholder="房间号" inputmode="numeric">
+  <div class="row">
+    <button class="btn" id="btnCreate">创建房间（蓝方）</button>
+    <button class="btn secondary" id="btnJoin">加入房间（红方）</button>
+  </div>
+  <div id="status">等待连接…</div>
+</div>
+
+<!-- 游戏界面 -->
+<div id="gameUI">
+  <canvas id="c"></canvas>
+  <div id="roleLabel"></div>
+  <div id="joy"><div id="joyKnob"></div></div>
+  <div id="joyHint">左右拖动移动</div>
+  <button id="jumpBtn">跳</button>
+  <button id="restartBtn">重新开始</button>
+</div>
+
+<script>
+// ========== 常量 ==========
+const GRAVITY       = 0.55;
+const SPEED         = 4.0;
+const JUMP_VELOCITY = -12;
+const SIZE          = 56;
+const MAX_HP        = 100;
+const DAMAGE        = 25;
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let GROUND_Y = 380;
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  GROUND_Y = canvas.height - 150;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ========== 联机状态 ==========
+let isHost = false;
+let connected = false;
+let peer = null;
+let conn = null;
+
+const localInput = { moveDir: 0, jump: false };
+const guestInput = { moveDir: 0, jump: false };
+let gameOver = false;
+let winner = '';
+let contactActive = false;
+
+// ========== 方块 ==========
+function makeSquare(x) {
+  return {
+    x, y: GROUND_Y, prevY: GROUND_Y,
+    w: SIZE, h: SIZE, vx: 0, vy: 0,
+    onGround: false, hp: MAX_HP,
+  };
+}
+let blue = makeSquare(120);
+let red  = makeSquare(canvas.width - 120 - SIZE);
+
+// ========== 联机：PeerJS ==========
+const statusEl = document.getElementById('status');
+function setStatus(t) { statusEl.textContent = t; }
+
+// 增加 STUN 服务器，改善局域网/跨网 NAT 穿透
+const peerConfig = {
+  config: {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19306' },
+      { urls: 'stun:stun1.l.google.com:19306' },
+      { urls: 'stun:stun.miwifi.com:3478' },
+    ],
+  },
+};
+
+function errText(type) {
+  switch (type) {
+    case 'peer-unavailable':  return '房间不存在：好友还没创建房间，或房间号输错';
+    case 'network':            return '网络连不上联机服务器，建议两人连同一个 Wi-Fi 后重试';
+    case 'server-unavailable':  return '联机服务器暂时连不上，请稍后刷新重试';
+    case 'socket-error':
+    case 'socket-closed':       return '联机通道断开，请重新创建/加入房间';
+    case 'unavailable-id':     return '房间号已被占用，请换一个房间重试';
+    case 'browser-incompatible': return '当前浏览器不支持联机，请换 Chrome / Edge';
+    default:                   return '连接错误：' + type;
+  }
+}
+
+document.getElementById('btnCreate').addEventListener('click', createRoom);
+document.getElementById('btnJoin').addEventListener('click', joinRoom);
+
+function secureCheck() {
+  if (!window.isSecureContext) {
+    setStatus('请用 HTTPS 链接打开本页面（本地文件/ http 无法联机）');
+    return false;
+  }
+  if (!window.Peer) {
+    setStatus('联机组件加载失败，请检查网络后刷新');
+    return false;
+  }
+  return true;
+}
+
+function createRoom() {
+  if (!secureCheck()) return;
+  const id = ('rg' + Math.floor(10000 + Math.random() * 90000)).toLowerCase();
+  peer = new Peer(id, peerConfig);
+  peer.on('open', () => {
+    isHost = true;
+    document.getElementById('roomInput').value = id;
+    setStatus('房间号 ' + id + '，等待好友加入…');
+  });
+  peer.on('connection', (c) => { conn = c; setupConn(); });
+  peer.on('error', (e) => setStatus(errText(e.type)));
+}
+
+function joinRoom() {
+  if (!secureCheck()) return;
+  const id = document.getElementById('roomInput').value.trim().toLowerCase();
+  if (!id) { setStatus('请输入房间号'); return; }
+  setStatus('正在加入房间 ' + id + ' …');
+  peer = new Peer(peerConfig);
+  peer.on('open', () => {
+    conn = peer.connect(id);
+    setupConn();
+  });
+  peer.on('error', (e) => setStatus(errText(e.type)));
+}
+
+function setupConn() {
+  conn.on('open', () => {
+    connected = true;
+    enterGame();
+  });
+  conn.on('data', onData);
+  conn.on('error', () => setStatus('连接通道出错，请重试'));
+  conn.on('close', () => {
+    connected = false;
+    setStatus('连接断开');
+    showRoom();
+  });
+}
+
+function onData(d) {
+  if (d.type === 'state' && !isHost) {
+    blue = d.blue; red = d.red;
+    gameOver = d.gameOver; winner = d.winner;
+  } else if (d.type === 'input' && isHost) {
+    guestInput.moveDir = d.moveDir;
+    if (d.jump) guestInput.jump = true;
+  }
+}
+
+function enterGame() {
+  document.getElementById('roomUI').style.display = 'none';
+  document.getElementById('gameUI').style.display = 'block';
+  document.getElementById('roleLabel').textContent = isHost ? '你是蓝方（左）' : '你是红方（右）';
+  if (isHost) document.getElementById('restartBtn').style.display = 'block';
+}
+
+function showRoom() {
+  document.getElementById('gameUI').style.display = 'none';
+  document.getElementById('roomUI').style.display = 'flex';
+}
+
+// ========== 输入：键盘（桌面调试） ==========
+const keys = {};
+window.addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  if (['ArrowUp', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  if (e.code === 'KeyR' && isHost && connected) resetGame();
+  if (e.code === 'KeyW' || e.code === 'ArrowUp' || e.code === 'Space') localInput.jump = true;
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+function pollKeyboard() {
+  let dir = 0;
+  if (keys['KeyA'] || keys['ArrowLeft']) dir -= 1;
+  if (keys['KeyD'] || keys['ArrowRight']) dir += 1;
+  if (dir !== 0) localInput.moveDir = dir;
+  else if (!joy.active) localInput.moveDir = 0;
+}
+
+// ========== 输入：左下角摇杆 ==========
+const joy = document.getElementById('joy');
+const knob = document.getElementById('joyKnob');
+const joyState = { active: false, id: null, baseX: 0, dx: 0 };
+
+function joySetKnob(dx) {
+  knob.style.transform = `translate(calc(-50% + ${dx}px), -50%)`;
+}
+joy.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  joyState.active = true;
+  joyState.id = t.identifier;
+  joyState.baseX = t.clientX;
+  joyState.dx = 0;
+}, { passive: false });
+joy.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    if (t.identifier !== joyState.id) continue;
+    joyState.dx = Math.max(-44, Math.min(44, t.clientX - joyState.baseX));
+    joySetKnob(joyState.dx);
+    localInput.moveDir = joyState.dx < -8 ? -1 : joyState.dx > 8 ? 1 : 0;
+  }
+}, { passive: false });
+function joyEnd(e) {
+  for (const t of e.changedTouches) {
+    if (t.identifier !== joyState.id) continue;
+    joyState.active = false;
+    joyState.id = null;
+    joyState.dx = 0;
+    joySetKnob(0);
+    localInput.moveDir = 0;
+  }
+}
+joy.addEventListener('touchend', joyEnd);
+joy.addEventListener('touchcancel', joyEnd);
+
+// 鼠标调试（桌面）
+let mouseJoy = false;
+joy.addEventListener('mousedown', (e) => { mouseJoy = true; joyState.baseX = e.clientX; });
+window.addEventListener('mousemove', (e) => {
+  if (!mouseJoy) return;
+  joyState.dx = Math.max(-44, Math.min(44, e.clientX - joyState.baseX));
+  joySetKnob(joyState.dx);
+  localInput.moveDir = joyState.dx < -8 ? -1 : joyState.dx > 8 ? 1 : 0;
+});
+window.addEventListener('mouseup', () => {
+  mouseJoy = false; joyState.dx = 0; joySetKnob(0); localInput.moveDir = 0;
+});
+
+// ========== 输入：右下角跳跃键 ==========
+const jumpBtn = document.getElementById('jumpBtn');
+function jumpPress(e) { e.preventDefault(); localInput.jump = true; jumpBtn.classList.add('active'); }
+function jumpRelease(e) { e.preventDefault(); jumpBtn.classList.remove('active'); }
+jumpBtn.addEventListener('touchstart', jumpPress, { passive: false });
+jumpBtn.addEventListener('touchend', jumpRelease);
+jumpBtn.addEventListener('touchcancel', jumpRelease);
+jumpBtn.addEventListener('mousedown', jumpPress);
+jumpBtn.addEventListener('mouseup', jumpRelease);
+
+document.getElementById('restartBtn').addEventListener('click', () => {
+  if (isHost && connected) resetGame();
+});
+
+// ========== 物理 ==========
+function physics(f) {
+  f.prevY = f.y;
+  f.vy += GRAVITY;
+  f.x += f.vx;
+  f.y += f.vy;
+
+  if (f.y >= GROUND_Y) {
+    f.y = GROUND_Y; f.vy = 0; f.onGround = true;
+  } else {
+    f.onGround = false;
+  }
+  if (f.x < 0) f.x = 0;
+  if (f.x + f.w > canvas.width) f.x = canvas.width - f.w;
+}
+
+function applyInput(f, inp) {
+  f.vx = inp.moveDir * SPEED;
+  if (inp.jump && f.onGround) {
+    f.vy = JUMP_VELOCITY;
+    f.onGround = false;
+  }
+  inp.jump = false;
+}
+
+// ========== 碰撞（沿用已验证规则：可站稳头顶、不穿模、静止方不被带动） ==========
+function collide(a, b) {
+  const al = a.x, ar = a.x + a.w, at = a.y - a.h, ab = a.y;
+  const bl = b.x, br = b.x + b.w, bt = b.y - b.h, bb = b.y;
+
+  const ox = Math.min(ar, br) - Math.max(al, bl);
+  const oy = Math.min(ab, bb) - Math.max(at, bt);
+  if (ox <= 0 || oy <= 0) return null;
+
+  const aLeftOfB = (a.x + a.w / 2) < (b.x + b.w / 2);
+  const aWasAbove = a.prevY <= bt + 2;
+  const bWasAbove = b.prevY <= at + 2;
+
+  let side;
+  if (aWasAbove || bWasAbove || oy <= ox) {
+    side = 'vertical';
+    let aAbove;
+    if (aWasAbove && !bWasAbove)       aAbove = true;
+    else if (bWasAbove && !aWasAbove)  aAbove = false;
+    else                               aAbove = (a.y - a.h / 2) < (b.y - b.h / 2);
+
+    if (aAbove) {
+      a.y = bt; a.vy = 0; a.onGround = true;
+    } else {
+      b.y = at; b.vy = 0; b.onGround = true;
+    }
+  } else {
+    side = 'horizontal';
+    const aActive = Math.abs(a.vx) > 0.01;
+    const bActive = Math.abs(b.vx) > 0.01;
+    if (aActive && !bActive) {
+      a.x = aLeftOfB ? bl - a.w : br;
+    } else if (bActive && !aActive) {
+      b.x = aLeftOfB ? ar : al - b.w;
+    } else if (aActive && bActive) {
+      const p = ox / 2;
+      if (aLeftOfB) { a.x -= p; b.x += p; } else { a.x += p; b.x -= p; }
+    }
+    a.vx = 0; b.vx = 0;
+  }
+  return side;
+}
+
+function combat() {
+  const side = collide(blue, red);
+  if (!side) { contactActive = false; return; }
+  if (contactActive) return;
+  contactActive = true;
+  if (side === 'horizontal') blue.hp = Math.max(0, blue.hp - DAMAGE);
+  else                       red.hp  = Math.max(0, red.hp  - DAMAGE);
+}
+
+// ========== 主机运算与状态同步 ==========
+function hostTick() {
+  pollKeyboard();
+  applyInput(blue, localInput);
+  applyInput(red, guestInput);
+  physics(blue);
+  physics(red);
+  combat();
+
+  if (blue.hp <= 0 || red.hp <= 0) {
+    gameOver = true;
+    winner = blue.hp <= 0 ? 'red' : 'blue';
+  }
+
+  conn.send({
+    type: 'state',
+    blue: { x: blue.x, y: blue.y, hp: blue.hp },
+    red:  { x: red.x,  y: red.y,  hp: red.hp  },
+    gameOver, winner,
+  });
+}
+
+function guestTick() {
+  pollKeyboard();
+  conn.send({ type: 'input', moveDir: localInput.moveDir, jump: localInput.jump });
+  localInput.jump = false;
+}
+
+function resetGame() {
+  blue = makeSquare(120);
+  red  = makeSquare(canvas.width - 120 - SIZE);
+  gameOver = false;
+  winner = '';
+  contactActive = false;
+  guestInput.moveDir = 0; guestInput.jump = false;
+}
+
+// ========== 渲染 ==========
+function drawHpBar(f, color) {
+  const barW = SIZE, barH = 6;
+  const barX = f.x, barY = f.y - SIZE - 12;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(barX, barY, barW, barH);
+  ctx.fillStyle = color;
+  ctx.fillRect(barX, barY, barW * (f.hp / MAX_HP), barH);
+}
+
+function render() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const sky = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  sky.addColorStop(0, '#3a4254');
+  sky.addColorStop(1, '#2b303b');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // 地面
+  ctx.fillStyle = '#b8743f';
+  ctx.fillRect(0, GROUND_Y, canvas.width, canvas.height - GROUND_Y);
+  ctx.fillStyle = '#8f572c';
+  ctx.fillRect(0, GROUND_Y, canvas.width, 6);
+
+  // 红方
+  ctx.fillStyle = '#e03b3b';
+  ctx.fillRect(red.x, red.y - SIZE, SIZE, SIZE);
+  drawHpBar(red, '#e03b3b');
+
+  // 蓝方
+  ctx.fillStyle = '#3b6fe0';
+  ctx.fillRect(blue.x, blue.y - SIZE, SIZE, SIZE);
+  drawHpBar(blue, '#3b6fe0');
+
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 28px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(winner === 'red' ? '红方胜利' : '蓝方胜利', canvas.width / 2, canvas.height / 2 - 10);
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.fillText(isHost ? '点击“重新开始”再来一局' : '等待主机重新开始', canvas.width / 2, canvas.height / 2 + 26);
+    ctx.textAlign = 'left';
+  }
+}
+
+// ========== 主循环 ==========
+function loop() {
+  if (connected) {
+    if (isHost) hostTick();
+    else guestTick();
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
